@@ -501,10 +501,14 @@ bool triggerUsAcq(void)
     // Such as switching HV MUX to RX
     startTimerFast();
 
-    // Wait for any of the events
-    waitEvent((SAPH_SEQ_ACQ_DONE_EVENT)  ||
-              (UUPS_INTERRUPT_DBG_EVENT) ||
-              (HS_PLL_UNLOCK_EVENT), false, LPM0_bits);
+    // Wait for any of the events. The mask must be a bitwise OR: with ||
+    // it evaluated to 1 (TIMER_SLOW_CCR0_EVENT), so the wait ended at the
+    // next period tick instead of at the end of the acquisition. The period
+    // tick stays in the mask as a deadline: an acquisition still running
+    // then is abandoned instead of being powered down mid-sequence.
+    waitEvent(SAPH_SEQ_ACQ_DONE_EVENT | SAPH_DATA_ERROR_EVENT |
+              SAPH_TIME_MF_TIMEOUT_EVENT | UUPS_INTERRUPT_DBG_EVENT |
+              HS_PLL_UNLOCK_EVENT | TIMER_SLOW_CCR0_EVENT, false, LPM0_bits);
 
     // Configure GPIOs after conversion
     // E.g. disable OPA
@@ -515,8 +519,28 @@ bool triggerUsAcq(void)
         UUPSCTL |= USSPWRDN;
         return false;
     }
-    else if (isEventFlagSet(UUPS_INTERRUPT_DBG_EVENT) == true)
+    else if (isEventFlagSet(SAPH_SEQ_ACQ_DONE_EVENT) == false)
     {
+        // Debug interrupt, SAPH error or deadline: stop the measurement and
+        // the pulse timer, and reset the USS module so that no late
+        // SEQ_ACQ_DONE arms the SPI for a frame we skip
+        SAPH_AIMSC &= ~(SEQDN);
+        timerFastStop();
+        UUPSCTL |= USSPWRDN;
+        // confUsSubsystem() configures nothing while the USS is busy, and the
+        // reset below has cleared the configuration: wait until it is off
+        uint8_t pwrdn_timeout = 0;
+        while ((UUPSCTL & (UPSTATE | USS_BUSY)) && (pwrdn_timeout < 5))
+        {
+            // ~ 30 us delay
+            timerSlowDelay(1, LPM3_bits);
+            pwrdn_timeout++;
+        }
+        UUPSCTL |= (USSSWRST);
+        UUPSCTL &= ~(USSSWRST);
+        // If it is still busy, the next frame fails again and retries this
+        confUsSubsystem();
+        HSPLLUSSXTLCTL &= ~USSXTEN;
         return false;
     }
 

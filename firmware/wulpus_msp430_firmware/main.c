@@ -41,6 +41,10 @@ uint8_t tx_rx_id = 0;
 // VGA fixed gain mode flag
 uint8_t vga_fixed_gain = 1;
 
+// Set when the acquisition-done callback armed the SPI DMA for this frame;
+// DATA_READY is only raised for an armed transfer
+static volatile bool spi_armed = false;
+
 // A routine to get configuration package from nRF
 static void getConfigPack(void);
 
@@ -48,6 +52,7 @@ static void getConfigPack(void);
 static void configAfterPowerUp(void);
 static void receiveUssConfPackage(void);
 static void usAcquisitionLoop(void);
+static void waitNextPeriod(void);
 
 // Callbacks implementation
 static void hsPllUnlockCallback(void);
@@ -77,6 +82,10 @@ int main(void)
         // Pause Timer Slow Software Events
         pauseTimerSlowSwEvents();
         disableAll();
+#if WULPUS_HV_SUPPLY_KEEP_ON
+        // disableAll() leaves it on between frames; between sessions it goes off
+        disableHvDcDcPwr();
+#endif
 
 
         // Receive Uss configuration package from nRF
@@ -268,8 +277,13 @@ static void usAcquisitionLoop(void)
             no_error = triggerUsAcq();
             if (no_error == false)
             {
-                // Wait for timer to elapse
-                waitTimerSlowElapse();
+                // The fast timer callback that switches the pulser off may
+                // not have run, and the done callback that switches the
+                // front end off and sinks the VGA gain input did not
+                disableHvPulser();
+                disableAll();
+                vgaDigipotSinkEnable();
+                waitNextPeriod();
                 continue;
             }
 
@@ -277,8 +291,19 @@ static void usAcquisitionLoop(void)
             // and we reached this line, then
             // wait for the SPI DMA transaction to be completed
 
-            // Wait for SPI DMA transmission to complete
-            usWaitForSpiDmaRx();
+            // Wait for SPI DMA transmission to complete, at most two
+            // periods: a host that missed DATA_READY or a transfer that lost
+            // a byte must not stop the stream. On timeout DATA_READY goes low
+            // and the next frame raises it again, a fresh edge for the host.
+            if (!spi_armed ||
+                !usWaitForSpiDmaRxTimeout(msp_config.measPeriod > 0x7FFF ?
+                                          0xFFFF : 2 * msp_config.measPeriod))
+            {
+                spi_armed = false;
+                waitNextPeriod();
+                continue;
+            }
+            spi_armed = false;
 
 
             // Check the SPI RX buffer for restart command
@@ -288,8 +313,7 @@ static void usAcquisitionLoop(void)
                 return;
             }
 
-            // Wait for timer to elapse
-            waitTimerSlowElapse();
+            waitNextPeriod();
 
             // Increment measurement frame number
             // And TX RX configuration ID
@@ -302,6 +326,19 @@ static void usAcquisitionLoop(void)
 }
 
 //// HELPER FUNCTIONS  ////
+
+// Start every acquisition at a fresh period tick, so that it has the whole
+// period before the deadline in triggerUsAcq(). The tick flag is left set by
+// a tick that passed while the frame was still being read (a late host read)
+// or during the SPI timeout; starting on it would start the acquisition
+// late in the period. That frame slot is skipped instead. After the deadline
+// it is always set: starting at once would pulse with the front end that
+// the error path just switched off, before the CCR2 event switches it on.
+static void waitNextPeriod(void)
+{
+    clearEventFlag(TIMER_SLOW_CCR0_EVENT);
+    waitTimerSlowElapse();
+}
 
 // Get configuration package from nRF
 static void getConfigPack(void)
@@ -351,11 +388,12 @@ static void saphSeqAcqDoneCallback(void)
     // if PLL unlock event occurs earlier the acquisition might be not valid
     if (isEventFlagSet(HS_PLL_UNLOCK_EVENT) == false)
     {
+        // Start SPI transaction
+        usStartSPI();
         // Enable DMA SPI interrupt
         // It will wake up the CPU from LPM0
         usSpiEnableDmaRxIsr();
-        // Start SPI transaction
-        usStartSPI();
+        spi_armed = true;
     }
 }
 

@@ -21,6 +21,7 @@
 
 #include "driverlib.h"
 #include "us_spi.h"
+#include "uslib_timers_isrs.h"
 
 // Buffers for US data
 uint8_t s_rx_buf_1[BYTES_PR_XFER_TX] = {0};
@@ -43,9 +44,24 @@ __interrupt void ISR_DMA (void)
 // measurement is finished. The function initiates one SPI transfer to
 // transfer the whole US frame to the nRF52. The data is handled by
 // the DMA.
+// Drops a partly received frame: the DMA channels stop and the eUSCI reset
+// clears its bit counter and overrun flag, so a lost or extra byte in one
+// transfer cannot shift the next one.
+static void usSpiReset(void)
+{
+    DMA_disableTransfers(DMA_CHANNEL_3);
+    DMA_disableTransfers(DMA_CHANNEL_4);
+    DMA_clearInterrupt(DMA_CHANNEL_4);
+    EUSCI_A_SPI_disable(EUSCI_A2_BASE);
+    EUSCI_A_SPI_enable(EUSCI_A2_BASE);
+}
+
 void usStartSPI(void)
 {
     // Double buffering not yet implemented
+
+    // Start every frame from a clean state, whatever the last transfer did
+    usSpiReset();
 
     // Fill in first byte to SPI TX buffer to be ready when the transaction starts
     uint8_t first_byte;
@@ -53,20 +69,55 @@ void usStartSPI(void)
     UCA2TXBUF = first_byte;
 
     // Set Source address of DMA channel 0 to US data, start at second byte
-    DMA_disableTransfers(DMA_CHANNEL_3);
+    DMA_setTransferSize(DMA_CHANNEL_3, sizeof(s_rx_buf_1) - 1);
     DMA_setSrcAddress(DMA_CHANNEL_3,
                       (uint32_t) 0x4001,
                       DMA_DIRECTION_INCREMENT);
     DMA_enableTransfers(DMA_CHANNEL_3);
 
     // Set Destination address of DMA channel 1 to s_rx_buf_1
-    DMA_disableTransfers(DMA_CHANNEL_4);
+    DMA_setTransferSize(DMA_CHANNEL_4, sizeof(s_rx_buf_1));
     DMA_setDstAddress(DMA_CHANNEL_4,
                       (uint32_t) s_rx_buf_1,
                       DMA_DIRECTION_INCREMENT);
     DMA_enableTransfers(DMA_CHANNEL_4);
 
     return;
+}
+
+// As usWaitForSpiDmaRx(), but gives up after `ticks` of the slow timer
+// (ACLK). The slow timer's period interrupts wake the CPU at least once per
+// measurement period, so the deadline is checked even if no transfer comes.
+bool usWaitForSpiDmaRxTimeout(uint16_t ticks)
+{
+    uint16_t gieStatus = ( __get_SR_register() & GIE);
+    uint16_t start = HWREG16(TIMER_SLOW_BASE + OFS_TAxR);
+    bool done;
+
+    GPIO_setOutputHighOnPin(GPIO_PORT_DATA_READY, GPIO_PIN_DATA_READY);
+
+    __disable_interrupt();
+    while(!dmaRxIsrFlag &&
+          (uint16_t)(HWREG16(TIMER_SLOW_BASE + OFS_TAxR) - start) < ticks)
+    {
+        __bis_SR_register(LPM0_bits + GIE);
+        __disable_interrupt();
+    }
+    done = dmaRxIsrFlag;
+
+    usSpiDisableDmaRxIsr();
+    dmaRxIsrFlag = 0;
+    GPIO_setOutputLowOnPin(GPIO_PORT_DATA_READY, GPIO_PIN_DATA_READY);
+    if (!done)
+    {
+        usSpiReset();
+    }
+
+    if(GIE == gieStatus)
+    {
+        __bis_SR_register(GIE);
+    }
+    return done;
 }
 
 // Wait for interrupt that indicates DMA RX complete
@@ -78,7 +129,9 @@ void usWaitForSpiDmaRx(void)
     // Generate "Data ready" signal for SPI master which will initiate the SPI transfer
     GPIO_setOutputHighOnPin(GPIO_PORT_DATA_READY, GPIO_PIN_DATA_READY);
 
-    // Check if dmaRXIsrFlag is raised
+    // Check if dmaRXIsrFlag is raised (interrupts off, so the DMA interrupt
+    // cannot slip in between the check and entering LPM0)
+    __disable_interrupt();
     while(!dmaRxIsrFlag)
     {
         // Enter LPM0 with global interrupts enabled

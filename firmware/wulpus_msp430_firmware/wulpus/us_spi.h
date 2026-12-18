@@ -48,6 +48,9 @@ void usStartSPI(void);
 // Wait for interrupt that indicates DMA RX complete
 void usWaitForSpiDmaRx(void);
 
+// Same with a deadline in slow-timer ticks; false: timed out, transfer dropped
+bool usWaitForSpiDmaRxTimeout(uint16_t ticks);
+
 // Get pointer to SPI RX buffer
 uint8_t * usSpiGetRxPtr(void);
 

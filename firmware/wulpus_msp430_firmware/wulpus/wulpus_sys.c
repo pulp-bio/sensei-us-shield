@@ -483,8 +483,28 @@ void vgaDigipotFixGain(void)
 }
 
 
+#if WULPUS_PWRUP_STAGGER
+// MCLK = DCO 8 MHz (system_pre_init.c)
+#define MCLK_CYCLES_PER_US      8ul
+#define PWRUP_WAIT(from_us, to_us) \
+    __delay_cycles(((unsigned long)(to_us) - (from_us)) * MCLK_CYCLES_PER_US)
+#endif
+
 void enableAll(void)
 {
+#if WULPUS_PWRUP_STAGGER
+    enableHvDcDcPwr();
+    enableHvPos();
+    PWRUP_WAIT(0, WULPUS_PWRUP_HV_NEG_US);
+    enableHvNeg();
+    PWRUP_WAIT(WULPUS_PWRUP_HV_NEG_US, WULPUS_PWRUP_VGA_US);
+    enableVgaPwr();
+    PWRUP_WAIT(WULPUS_PWRUP_VGA_US, WULPUS_PWRUP_PREAMP_US);
+    enablePreampPwr();
+    PWRUP_WAIT(WULPUS_PWRUP_PREAMP_US, WULPUS_PWRUP_ENABLE_US);
+    enablePreamp();
+    enableLowPassFilter();
+#else
     // WULPUS PRO (17.04.25)
     // Enable Low Pass Filter
     enableLowPassFilter();
@@ -499,6 +519,7 @@ void enableAll(void)
     enableHvDcDcPwr();
     enableHvNeg();
     enableHvPos();
+#endif
 
     return;
 }
@@ -516,7 +537,9 @@ void disableAll(void)
     disablePreamp();
     disablePreampPwr();
 
+#if !WULPUS_HV_SUPPLY_KEEP_ON
     disableHvDcDcPwr();
+#endif
     disableHvNeg();
     disableHvPos();
 
